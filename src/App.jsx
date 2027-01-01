@@ -181,6 +181,17 @@ const d = JSON.parse(text.replace(/:\s*NaN\b/g, ":null").replace(/:\s*-?Infinity
 // Where each holding's payout figure came from
 const SOURCES = { coupon:"Coupon", schwab:"Schwab paid", yahoo:"Yahoo avg", edited:"Edited" };
 
+// ── Saved data (this browser only) ─────────────────────────────────────────
+const store = {
+  get(k)   { try { return JSON.parse(localStorage.getItem(k)); } catch { return null; } },
+  set(k,v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} },
+  clear()  { try { ["fic_v1","fic_txns_v1","fic_loaded_v1"].forEach(k=>localStorage.removeItem(k)); } catch {} },
+};
+const today = () => new Date().toLocaleDateString("en-US",{month:"short",day:"numeric",year:"numeric"});
+
+// Yields at or above this are flagged for a second look
+const HIGH_YIELD = 18;
+
 // ── Calc helpers ───────────────────────────────────────────────────────────
 function calcMonthly(holdings) {
   const t = Array(12).fill(0);
@@ -605,9 +616,9 @@ function HoldingModal({holding, onSave, onClose}) {
             </select>
           </div>
           <div className="fi"><label>Shares</label><input className="inp" type="number" min="0" step="0.01" value={f.shares} onChange={e=>s("shares",e.target.value)}/></div>
-          <div className="fi"><label>Div per Payment ($)</label><input className="inp" type="number" min="0" step="0.0001" value={f.divPerShare} onChange={e=>s("divPerShare",e.target.value)}/></div>
+          <div className="fi"><label>Div per Payment ($)</label><input className="inp" type="number" min="0" step="0.0001" value={f.divPerShare} onChange={e=>setF(p=>({...p,divPerShare:e.target.value,source:"edited"}))}/></div>
           <div className="fi"><label>Frequency</label>
-            <select className="inp" value={f.freqId} onChange={e=>s("freqId",e.target.value)}>
+            <select className="inp" value={f.freqId} onChange={e=>setF(p=>({...p,freqId:e.target.value,source:"edited"}))}>
               {FREQ.map(x=><option key={x.id} value={x.id}>{x.label}</option>)}
             </select>
           </div>
@@ -616,7 +627,7 @@ function HoldingModal({holding, onSave, onClose}) {
         {+f.shares>0&&+f.divPerShare>0&&<div className="prev">Annual: <strong>{fmt(prev)}</strong></div>}
         <div className="mftr">
           <button className="cbtn" onClick={onClose}>Cancel</button>
-          <button className="sbtn" disabled={!valid} onClick={()=>onSave({...f,shares:+f.shares,divPerShare:+f.divPerShare,source:holding&&+f.divPerShare===+holding.divPerShare&&f.freqId===holding.freqId?holding.source:"edited",id:holding?.id||Date.now()})}>
+          <button className="sbtn" disabled={!valid} onClick={()=>onSave({...f,shares:+f.shares,divPerShare:+f.divPerShare,id:holding?.id||Date.now()})}>
             {holding?"Save Changes":"Add Holding"}
           </button>
         </div>
@@ -636,9 +647,6 @@ export default function App() {
   const [modal, setModal]         = useState(null);
   const [impModal, setImpModal]   = useState(null);
   const [active, setActive]       = useState(null);
-  const [target, setTarget]       = useState(105000);
-  const [editTarget, setEditTarget] = useState(false);
-  const [tmpTarget, setTmpTarget] = useState("105000");
   const [rdy, setRdy]             = useState(false);
   const [bulkRunning, setBulkRunning] = useState(false);
   const [bulkStatus, setBulkStatus]   = useState("");
@@ -649,22 +657,24 @@ export default function App() {
   const fileRef = useRef();
   const txnRef  = useRef();
   const txns    = useRef([]);
+  const [loaded, setLoaded] = useState(""); // date the prices were looked up
 
-  // Persist
+  // Reload whatever was saved last time
   useEffect(()=>{
-    (async()=>{
-      try {
-        const s = await window.storage?.get("fic_v1");
-        const t = await window.storage?.get("fic_target_v1");
-        if (s?.value) { const p=JSON.parse(s.value); if(p.length>0){setHoldings(p);setAppState("dashboard");} }
-        if (t?.value) setTarget(+t.value);
-      } catch {}
-      setRdy(true);
-    })();
+    const saved = store.get("fic_v1");
+    txns.current = store.get("fic_txns_v1") || [];
+    setLoaded(store.get("fic_loaded_v1") || "");
+    if (Array.isArray(saved) && saved.length>0) { setHoldings(saved); setAppState("dashboard"); }
+    setRdy(true);
   },[]);
 
-  useEffect(()=>{ if(!rdy) return; window.storage?.set("fic_v1",JSON.stringify(holdings)).catch(()=>{}); },[holdings,rdy]);
-  useEffect(()=>{ if(!rdy) return; window.storage?.set("fic_target_v1",String(target)).catch(()=>{}); },[target,rdy]);
+  // Save changes, but not a half-finished lookup
+  useEffect(()=>{ if(rdy && holdings.length && appState!=="processing") store.set("fic_v1",holdings); },[holdings,rdy,appState]);
+
+  const resetAll = () => {
+    if (!window.confirm("Clear all holdings, transactions and edits saved in this browser?")) return;
+    store.clear(); txns.current=[]; setLoaded(""); setHoldings([]); setAppState("upload");
+  };
 
   // Replace Yahoo's figures with what Schwab actually paid, where the file shows it
   const withTransactions = list => !txns.current.length ? list
@@ -672,6 +682,7 @@ export default function App() {
 
   const loadTransactions = rows => {
     txns.current = readTransactions(rows);
+    store.set("fic_txns_v1", txns.current);
     const updated = withTransactions(holdings);
     setHoldings(updated);
     const n = updated.filter(h=>h.source==="schwab").length;
@@ -680,7 +691,7 @@ export default function App() {
   };
 
   // Auto-lookup after import
-  const runAutoLookup = async (holdingsList) => {
+  const runAutoLookup = async (holdingsList, edits={}) => {
     let dot=0;
     const blink = setInterval(()=>{ dot=(dot+1)%4; setProcMsg("Processing"+".".repeat(dot)); },500);
     let updated = [...holdingsList];
@@ -717,7 +728,8 @@ export default function App() {
     }
     clearInterval(blink);
     setProcTicker("");
-    updated = withTransactions(updated);
+    updated = withTransactions(updated.map(h=>edits[h.ticker]?{...h,...edits[h.ticker],lookupError:null}:h));
+    setLoaded(today()); store.set("fic_loaded_v1", today());
     setHoldings(updated);
     const problems = updated.filter(h=>h.lookupError);
     if (problems.length===0) { setAppState("allclear"); }
@@ -755,10 +767,13 @@ export default function App() {
       id:Date.now()+i, ticker:r.ticker, name:r.name||r.ticker,
       type:"stock", shares:r.shares, divPerShare:0, freqId:"q_mar", notes:"needs-lookup",
     }));
+    // Keep figures typed in by hand when a fresh portfolio file is loaded
+    const edits = {};
+    holdings.filter(h=>h.source==="edited").forEach(h=>{ edits[h.ticker]={divPerShare:h.divPerShare,freqId:h.freqId,source:"edited"}; });
     setHoldings(newH);
     setImpModal(null);
     setAppState("processing");
-    runAutoLookup(newH);
+    runAutoLookup(newH, edits);
   };
 
   const applySuggestion = (holdingId, newTicker, data) => {
@@ -783,7 +798,7 @@ export default function App() {
       await new Promise(res=>{
         const timer=setTimeout(()=>{done++;errs++;res();},30000);
         aiLookup(h.ticker,
-          d=>{clearTimeout(timer);setHoldings(p=>p.map(x=>x.id===h.id?{...x,...d,ticker:x.ticker,shares:x.shares,notes:"",lookupError:null,suggestions:null}:x));done++;res();},
+          d=>{clearTimeout(timer);setHoldings(p=>p.map(x=>x.id===h.id?withTransactions([{...x,...d,ticker:x.ticker,shares:x.shares,notes:"",lookupError:null,suggestions:null}])[0]:x));done++;res();},
           err=>{clearTimeout(timer);const suggs=generateSuggestions(h.ticker);setHoldings(p=>p.map(x=>x.id===h.id?{...x,notes:"error",lookupError:err,suggestions:suggs}:x));done++;errs++;res();},
           ()=>{},
           h.name
@@ -796,7 +811,7 @@ export default function App() {
     setTimeout(()=>setBulkStatus(""),8000);
   };
 
-  const saveH  = h  => {setHoldings(p=>modal?.id?p.map(x=>x.id===h.id?h:x):[...p,h]);setModal(null);};
+  const saveH  = h0 => {const [h]=withTransactions([h0]);setHoldings(p=>modal?.id?p.map(x=>x.id===h.id?h:x):[...p,h]);setModal(null);};
   const delH   = id => setHoldings(p=>p.filter(h=>h.id!==id));
   const updS   = (id,v) => setHoldings(p=>p.map(h=>h.id===id?{...h,shares:Math.max(0,+v||0)}:h));
 
@@ -807,12 +822,11 @@ export default function App() {
   const mx  = Math.max(...mo,1);
   const bst = mo.indexOf(Math.max(...mo));
   const nowM = new Date().getMonth();
-  const gap  = ann-target;
   const needsLookup  = holdings.filter(h=>h.notes==="needs-lookup").length;
   const problemCount = holdings.filter(h=>h.lookupError).length;
   const mktVal = holdings.reduce((a,h)=>a+(h.price||0)*h.shares,0);
   const barD = MN.map((m,i)=>({month:m,income:+mo[i].toFixed(2)}));
-  const cumD = MN.map((m,i)=>({month:m,actual:+mo.slice(0,i+1).reduce((a,b)=>a+b,0).toFixed(2),target:+((target/12)*(i+1)).toFixed(2)}));
+  const cumD = MN.map((m,i)=>({month:m,actual:+mo.slice(0,i+1).reduce((a,b)=>a+b,0).toFixed(2)}));
   const payers = mi => holdings.filter(h=>{const f=FREQ.find(f=>f.id===h.freqId);return f?.months.includes(mi+1)&&h.divPerShare>0;});
 
   if (!rdy) return <div style={{minHeight:"100vh",background:"#f1f5f9"}}/>;
@@ -867,7 +881,7 @@ export default function App() {
             <div className="logo">FIC</div>
             <div>
               <div className="title">Fixed Income Calculator</div>
-              <div className="sub">{holdings.length} positions</div>
+              <div className="sub">{holdings.length} positions{loaded&&" — prices from "+loaded}</div>
             </div>
             <div className="navtabs">
               <button className={"ntab"+(view==="dashboard"?" active":"")} onClick={()=>setView("dashboard")}>Dashboard</button>
@@ -883,7 +897,7 @@ export default function App() {
             <button className="ibtn" onClick={()=>fileRef.current&&fileRef.current.click()}>Import CSV</button>
             <button className="ibtn" onClick={()=>txnRef.current&&txnRef.current.click()}>Import Transactions</button>
             <button className="abtn" onClick={()=>setModal("add")}>+ Add</button>
-            <button className="rbtn" onClick={()=>{setHoldings([]);setAppState("upload");}}>Reset</button>
+            <button className="rbtn" onClick={resetAll}>Reset</button>
           </div>
         </header>
 
@@ -892,34 +906,11 @@ export default function App() {
         {view==="problems"&&<StepProblems holdings={holdings} onApplySuggestion={applySuggestion} onRetryAll={bulkLookup} onGoToDashboard={()=>setView("dashboard")}/>}
 
         {view==="dashboard"&&<>
-          <div className="goalbar">
-            <div className="goalleft">
-              <span className="goallbl">Annual Income Goal:</span>
-              {editTarget?(
-                <span style={{display:"flex",alignItems:"center",gap:8}}>
-                  $<input className="goalinp" type="number" value={tmpTarget} onChange={e=>setTmpTarget(e.target.value)}
-                    onBlur={()=>{setTarget(+tmpTarget||105000);setEditTarget(false);}}
-                    onKeyDown={e=>{if(e.key==="Enter"||e.key==="Escape"){setTarget(+tmpTarget||105000);setEditTarget(false);}}} autoFocus/>
-                </span>
-              ):(
-                <span className="goalval" onClick={()=>{setTmpTarget(String(target));setEditTarget(true);}}>{fmt(target)} (click to edit)</span>
-              )}
-            </div>
-            <div className="goalright">
-              <div className="goaltrack"><div className="goalfill" style={{width:Math.min(ann/target*100,100).toFixed(1)+"%",background:gap>=0?"#10b981":"#3b82f6"}}/></div>
-              <span className="goalpct" style={{color:gap>=0?"#10b981":"#3b82f6"}}>
-                {(ann/target*100).toFixed(0)}% {gap>=0?"above goal":fmt(Math.abs(gap))+" to go"}
-              </span>
-            </div>
-          </div>
-
           <div className="kpis">
             {[
               {l:"Annual Income", v:fmt(ann),        s:"projected",       c:"#1e293b"},
               {l:"Monthly Avg",   v:fmt(avg),        s:"per month",       c:"#1e293b"},
               {l:"Best Month",    v:MN[bst],         s:fmt(Math.max(...mo))+" est", c:"#8b5cf6"},
-              {l:"Income Goal",   v:fmt(target),     s:"your target",     c:"#1e293b"},
-              {l:"Progress",      v:(ann/target*100).toFixed(0)+"%", s:gap>=0?"on track":"needs income", c:gap>=0?"#10b981":"#3b82f6"},
               {l:"Holdings",      v:holdings.length, s:"positions",       c:"#1e293b"},
               {l:"Market Value",  v:mktVal>0?fmt(mktVal):"--", s:"based on lookups", c:"#1e293b"},
             ].map((k,i)=>(
@@ -945,7 +936,7 @@ export default function App() {
                 </Bar>
               </BarChart>
             </ResponsiveContainer>
-            <div className="hint">Monthly goal pace: {fmt(target/12)} | Blue = selected | Green = current month</div>
+            <div className="hint">Monthly average: {fmt(avg)} | Blue = selected | Green = current month</div>
             {active!==null&&(
               <div className="mdet">
                 <div className="mdhdr"><strong>{MN[active]} — {payers(active).length} payers</strong><span style={{color:"#3b82f6",fontFamily:"monospace"}}>{fmt(mo[active])}</span></div>
@@ -977,6 +968,7 @@ export default function App() {
                       const hasErr=!!h.lookupError;
                       const needsL=h.notes==="needs-lookup";
                       const mv=h.price!=null?h.price*h.shares:null;
+                      const yl=an>0&&mv>0?an/mv*100:0;
                       return(
                         <tr key={h.id} style={{background:hasErr?"#fef2f2":needsL?"#fffbeb":""}}>
                           <td><div style={{display:"flex",alignItems:"center",gap:5}}>
@@ -986,7 +978,7 @@ export default function App() {
                               {needsL&&!hasErr&&<span style={{color:"#f59e0b",fontSize:9,marginLeft:2}}>!</span>}
                             </span>
                           </div></td>
-                          <td><div style={{fontSize:10,color:"#64748b",maxWidth:180,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{h.name}</div></td>
+                          <td><div className="nm">{h.name}</div></td>
                           <td><span style={{background:ti?.bg,color:ti?.color,fontFamily:"monospace",fontSize:9,padding:"2px 6px",borderRadius:20}}>{ti?.label}</span></td>
                           <td><input className="sinp" type="number" min="0" step="0.01" value={h.shares} onChange={e=>updS(h.id,e.target.value)}/></td>
                           <td style={{fontFamily:"monospace",fontSize:10,color:"#64748b"}}>{h.price!=null?fmt(h.price,2):"--"}</td>
@@ -998,7 +990,10 @@ export default function App() {
                             {an>0?fmt(an):hasErr?"Fix needed":"No Dividend"}
                             {h.special>0&&<div style={{fontSize:8,color:"#d97706",whiteSpace:"nowrap"}}>+{fmt(h.special)} special</div>}
                           </td>
-                          <td style={{fontFamily:"monospace",fontSize:10,color:"#64748b"}}>{an>0&&mv>0?(an/mv*100).toFixed(2)+"%":"--"}</td>
+                          <td style={{fontFamily:"monospace",fontSize:10,color:yl>=HIGH_YIELD?"#d97706":"#64748b",fontWeight:yl>=HIGH_YIELD?700:400}}>
+                            {yl>0?yl.toFixed(2)+"%":"--"}
+                            {yl>=HIGH_YIELD&&<div style={{fontSize:8}}>⚠ Check</div>}
+                          </td>
                           <td><div style={{display:"flex",gap:3}}>
                             {hasErr&&<button className="rb" style={{color:"#ef4444",borderColor:"#fca5a5"}} onClick={()=>setView("problems")}>Fix</button>}
                             <button className="rb" onClick={()=>setModal(h)}>Edit</button>
@@ -1035,18 +1030,17 @@ export default function App() {
                 ):<div style={{textAlign:"center",color:"#94a3b8",fontSize:12,padding:20}}>Add dividend rates to see breakdown</div>}
               </div>
               <div className="card">
-                <div className="chdr"><span className="ctit">Cumulative vs Goal</span></div>
+                <div className="chdr"><span className="ctit">Cumulative Income</span></div>
                 <ResponsiveContainer width="100%" height={120}>
                   <AreaChart data={cumD} margin={{top:8,right:12,left:0,bottom:0}}>
                     <defs><linearGradient id="cg" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor="#3b82f6" stopOpacity={0.2}/><stop offset="100%" stopColor="#3b82f6" stopOpacity={0}/></linearGradient></defs>
                     <XAxis dataKey="month" tick={{fill:"#94a3b8",fontSize:9}} axisLine={false} tickLine={false}/>
                     <YAxis hide/>
                     <Tooltip formatter={v=>fmt(v)} contentStyle={{background:"#fff",border:"1px solid #e2e8f0",borderRadius:8,fontFamily:"monospace",fontSize:10}}/>
-                    <Area type="monotone" dataKey="target" stroke="#cbd5e1" strokeWidth={1} strokeDasharray="4 4" fill="none" name="Goal"/>
                     <Area type="monotone" dataKey="actual" stroke="#3b82f6" strokeWidth={2} fill="url(#cg)" dot={false} name="Actual"/>
                   </AreaChart>
                 </ResponsiveContainer>
-                <div className="hint" style={{marginTop:4}}>Blue = actual | Dashed = goal pace</div>
+                <div className="hint" style={{marginTop:4}}>Running total for the year</div>
               </div>
 
               <div className="card">
@@ -1071,10 +1065,10 @@ export default function App() {
           </div>
 
           <div className="card">
-            <div className="chdr"><span className="ctit">Income Calendar</span><span className="cbdg">Click month for detail | Green = at or above goal</span></div>
+            <div className="chdr"><span className="ctit">Income Calendar</span><span className="cbdg">Click month for detail | Green = at or above your average month</span></div>
             <div className="calgrid">
               {MN.map((m,i)=>{
-                const pc=mo[i]/mx; const at=mo[i]>=(target/12); const p=payers(i);
+                const pc=mo[i]/mx; const at=mo[i]>=avg; const p=payers(i);
                 return(
                   <div key={m} className={"cal"+(active===i?" cala":"")+(i===nowM?" caln":"")} onClick={()=>setActive(active===i?null:i)}>
                     <div style={{fontFamily:"monospace",fontSize:9,color:"#94a3b8",textTransform:"uppercase"}}>{m}</div>
@@ -1093,6 +1087,7 @@ export default function App() {
         <div className="footer">Fixed Income Calculator | {holdings.length} positions | {fmt(ann)} projected annual income | Your data stays in your browser</div>
       </div>
 
+      {impModal&&<ImportModal rows={impModal} onConfirm={confirmImport} onClose={()=>setImpModal(null)}/>}
       {modal&&<HoldingModal holding={modal==="add"?null:modal} onSave={saveH} onClose={()=>setModal(null)}/>}
     </>
   );
@@ -1155,18 +1150,7 @@ body{background:#f1f5f9;color:#1e293b;font-family:'Outfit',sans-serif;}
 .rbtn{background:#fff;color:#94a3b8;border:1px solid #e2e8f0;border-radius:8px;padding:7px 12px;font-family:'Outfit',sans-serif;font-size:12px;cursor:pointer;}
 .lbtn{background:#fef3c7;color:#92400e;border:1px solid #fcd34d;border-radius:8px;padding:7px 12px;font-family:'Outfit',sans-serif;font-weight:600;font-size:12px;cursor:pointer;}
 .bstat{font-family:'DM Mono',monospace;font-size:11px;color:#10b981;background:#f0fdf4;border:1px solid #bbf7d0;padding:4px 9px;border-radius:8px;}
-.goalbar{background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:14px 18px;display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;}
-.goalleft{display:flex;align-items:center;gap:10px;flex-wrap:wrap;}
-.goallbl{font-size:12px;font-weight:600;color:#64748b;}
-.goalval{font-size:17px;font-weight:700;cursor:pointer;border-bottom:2px dashed #e2e8f0;padding-bottom:1px;}
-.goalval:hover{border-color:#3b82f6;}
-.goalinp{font-size:16px;font-weight:700;width:120px;border:2px solid #3b82f6;border-radius:6px;padding:2px 8px;font-family:'Outfit',sans-serif;outline:none;}
-.goalright{display:flex;align-items:center;gap:12px;flex:1;min-width:180px;}
-.goaltrack{flex:1;height:8px;background:#e2e8f0;border-radius:99px;overflow:hidden;}
-.goalfill{height:100%;border-radius:99px;transition:width .6s;}
-.goalpct{font-family:'DM Mono',monospace;font-size:11px;white-space:nowrap;font-weight:500;}
-.kpis{display:grid;grid-template-columns:repeat(7,1fr);gap:10px;}
-@media(max-width:1100px){.kpis{grid-template-columns:repeat(4,1fr);}}
+.kpis{display:grid;grid-template-columns:repeat(5,1fr);gap:10px;}
 @media(max-width:700px){.kpis{grid-template-columns:repeat(3,1fr);}}
 @media(max-width:500px){.kpis{grid-template-columns:repeat(2,1fr);}}
 .kpi{background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:12px 14px;}
@@ -1183,8 +1167,10 @@ body{background:#f1f5f9;color:#1e293b;font-family:'Outfit',sans-serif;}
 .mdhdr strong{color:#1e293b;}
 .chips{display:flex;flex-wrap:wrap;gap:6px;}
 .chip{display:flex;align-items:center;gap:5px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:20px;padding:3px 9px;}
-.midrow{display:grid;grid-template-columns:1fr 275px;gap:14px;}
-@media(max-width:900px){.midrow{grid-template-columns:1fr;}}
+.midrow{display:grid;grid-template-columns:minmax(0,1fr) 275px;gap:14px;}
+.nm{font-size:10px;color:#64748b;max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+@media(max-width:1300px){.nm{max-width:118px;}.midrow .tbl th,.midrow .tbl tr td{padding-left:4px;padding-right:4px;}.midrow .card{padding:14px;}}
+@media(max-width:900px){.midrow{grid-template-columns:minmax(0,1fr);}}
 .tbl{width:100%;border-collapse:collapse;font-size:11px;}
 .tbl th{font-family:'DM Mono',monospace;font-size:9px;text-transform:uppercase;letter-spacing:.1em;color:#94a3b8;text-align:left;padding:5px 7px;border-bottom:2px solid #f1f5f9;white-space:nowrap;}
 .tbl tr td{padding:7px 7px;border-bottom:1px solid #f8fafc;vertical-align:middle;}
