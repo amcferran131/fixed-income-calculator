@@ -91,60 +91,74 @@ function getShares(row) {
   return key ? row[key] : "0";
 }
 
+// ── Schwab symbols and coupons ─────────────────────────────────────────────
+// Schwab writes preferreds as EQH/PRC; Yahoo writes the same security as EQH-PC.
+const YAHOO_EXCEPTIONS = { "DCOM/PR":"DCOMP" };
+function toYahoo(ticker) {
+  const t = ticker.toUpperCase();
+  return YAHOO_EXCEPTIONS[t] || t.replace(/\/PR([A-Z])$/, "-P$1");
+}
+
+// Preferreds and baby bonds pay a fixed rate on par, whatever the market price.
+// Par is $25 unless listed here.
+const PAR_VALUES = { "GOOGN":50, "GOOGM":50, "WFC/PRL":1000, "WFC-PL":1000 };
+
+// Reads the rate from Schwab's description, e.g. "FIFTH THIRD B 4.95% PFDPFD SER K".
+function couponPayment(ticker, name, price) {
+  const m = (name||"").match(/(\d+(?:\.\d+)?)\s*%\s*PFD/i);
+  if (!m) return null;
+  const rate = +m[1], par = PAR_VALUES[ticker.toUpperCase()] || 25;
+  if (!(rate > 0 && rate <= 15)) return null;
+  if (price != null && price > par*1.5) return null; // par is probably not $25
+  return rate/100*par/4;
+}
+
+// These pay quarterly. Yahoo often misreads newer issues as annual or semi-annual,
+// so work out the quarter from the last ex-dividend date (cash follows in ~2-3 weeks).
+function quarterlyFreq(freqId, lastExDate) {
+  if (/^q_/.test(freqId||"")) return freqId;
+  if (!lastExDate) return "q_mar";
+  const d = new Date(lastExDate+"T12:00:00"); d.setDate(d.getDate()+18);
+  return ["q_mar","q_jan","q_feb"][(d.getMonth()+1)%3];
+}
+
 // ── Suggestion Engine ──────────────────────────────────────────────────────
 function generateSuggestions(ticker) {
   const t = ticker.toUpperCase();
   const suggestions = [];
 
-  // BASE/PRA, BASE/PRB → try BASE/PR (e.g. RLJ/PRA → RLJ/PR ✓)
-  const slashPRSeries = t.match(/^(.+)\/PR([A-Z])$/);
-  if (slashPRSeries) {
-    const [, base, series] = slashPRSeries;
-    suggestions.push({ ticker: base+"/PR",        confidence:"green",  reason:"Drop series letter → "+base+"/PR" });
-    suggestions.push({ ticker: base+"P"+series,   confidence:"yellow", reason:"Concatenated → "+base+"P"+series });
-    suggestions.push({ ticker: base,              confidence:"red",    reason:"Common stock → "+base });
-    return suggestions;
-  }
-  // BASE-PRA, BASE-PRB
-  const dashPRSeries = t.match(/^(.+)-PR([A-Z])$/);
-  if (dashPRSeries) {
-    const [, base, series] = dashPRSeries;
-    suggestions.push({ ticker: base+"/PR",        confidence:"green",  reason:"Slash format → "+base+"/PR" });
-    suggestions.push({ ticker: base+"P"+series,   confidence:"yellow", reason:"No separator → "+base+"P"+series });
-    suggestions.push({ ticker: base,              confidence:"red",    reason:"Common stock → "+base });
-    return suggestions;
-  }
-  // BASE/PR (no series) — e.g. DCOM/PR → DCOMP
-  const slashPRBase = t.match(/^(.+)\/PR$/);
-  if (slashPRBase) {
-    const [, base] = slashPRBase;
-    suggestions.push({ ticker: base+"P",  confidence:"green",  reason:"Concatenated → "+base+"P" });
-    suggestions.push({ ticker: base+"PA", confidence:"yellow", reason:"Series A → "+base+"PA" });
-    suggestions.push({ ticker: base,      confidence:"red",    reason:"Common stock → "+base });
-    return suggestions;
-  }
-  // Generic
+  // Preferreds: never suggest BASE/PR or BASE. Both return the common stock.
+  const series = !/\/PR$/.test(t) && t.match(/^(.+?)[/-]PR?([A-Z])$/);
   const noSep = t.replace(/[/\-.]/g,"");
-  if (noSep !== t) suggestions.push({ ticker:noSep, confidence:"green",  reason:"Remove separators → "+noSep });
-  const baseOnly = t.replace(/[/\-.]?P[RA-Z]?$/i,"");
-  if (baseOnly !== t && baseOnly !== noSep) suggestions.push({ ticker:baseOnly, confidence:"yellow", reason:"Base ticker → "+baseOnly });
+  if (series) {
+    const [, base, letter] = series;
+    suggestions.push({ ticker: base+"-P"+letter, confidence:"green",  reason:"Yahoo preferred format → "+base+"-P"+letter });
+    suggestions.push({ ticker: base+"P"+letter,  confidence:"yellow", reason:"Concatenated → "+base+"P"+letter });
+  } else if (/\/PR$/.test(t)) {
+    const base = t.slice(0,-3);
+    suggestions.push({ ticker: base+"P",   confidence:"green",  reason:"Concatenated → "+base+"P" });
+    suggestions.push({ ticker: base+"-PA", confidence:"yellow", reason:"Series A → "+base+"-PA" });
+  } else if (noSep !== t) {
+    suggestions.push({ ticker:noSep, confidence:"green", reason:"Remove separators → "+noSep });
+  }
   while (suggestions.length < 3) suggestions.push({ ticker:"", confidence:"red", reason:"Manual entry needed" });
   return suggestions.slice(0,3);
 }
 
 // ── Railway API ────────────────────────────────────────────────────────────
-async function aiLookup(ticker, onResult, onError, onLoad) {
+async function aiLookup(ticker, onResult, onError, onLoad, name) {
   onLoad(true);
   try {
     const r = await fetch("/api/dividends", {
       method:"POST", headers:{"Content-Type":"application/json"},
-      body: JSON.stringify({ tickers:[ticker] }),
+      body: JSON.stringify({ tickers:[toYahoo(ticker)] }),
     });
     const text = await r.text();
 const d = JSON.parse(text.replace(/:\s*NaN\b/g, ":null").replace(/:\s*-?Infinity\b/g, ":null"));
     if (d.errors?.length && !d.results?.length) throw new Error(d.errors[0].error);
     const data = d.results?.[0];
     if (!data) throw new Error("No data returned");
+    const coupon = couponPayment(ticker, name, data.price);
     onResult({
       divPerShare: data.dividend_per_payment ?? (data.dividend_per_share != null && data.payment_frequency ? +(data.dividend_per_share/data.payment_frequency).toFixed(4) : 0),
       freqId: data.freqId ?? "q_mar",
@@ -152,8 +166,14 @@ const d = JSON.parse(text.replace(/:\s*NaN\b/g, ":null").replace(/:\s*-?Infinity
       ...(data.price != null  ? { price:data.price }                      : {}),
       ...(data.last_payment_date ? { lastPaymentDate:data.last_payment_date } : {}),
       ...(data.note           ? { notes:data.note }                       : {}),
+      ...(coupon ? { divPerShare:coupon, freqId:quarterlyFreq(data.freqId, data.last_payment_date), type:"preferred" } : {}),
     });
-  } catch(e) { onError(e.message||"Failed"); }
+  } catch(e) {
+    // Yahoo has nothing (e.g. DCOMP), but the coupon still tells us the income.
+    const coupon = couponPayment(ticker, name);
+    if (coupon) onResult({ divPerShare:coupon, freqId:"q_mar", type:"preferred" });
+    else onError(e.message||"Failed");
+  }
   finally { onLoad(false); }
 }
 
@@ -329,7 +349,8 @@ function StepProblems({holdings, onApplySuggestion, onRetryAll, onGoToDashboard}
         setTrying(p=>({...p,[holding.id]:null}));
         setTryResult(p=>({...p,[holding.id]:{ok:false,msg:"Failed: "+err}}));
       },
-      ()=>{}
+      ()=>{},
+      holding.name
     );
   };
 
@@ -384,7 +405,7 @@ function StepProblems({holdings, onApplySuggestion, onRetryAll, onGoToDashboard}
             </div>
 
             <div style={{fontFamily:"'Outfit',sans-serif",fontSize:15,fontWeight:800,color:"#1e293b",marginBottom:10}}>
-              3 Suggested Replacements — Click to Test &amp; apply
+              Suggested Replacements — Click to Test &amp; apply
             </div>
             <div style={{display:"flex",flexDirection:"column",gap:7}}>
               {suggs.map((sg,idx) => {
@@ -559,7 +580,7 @@ function HoldingModal({holding, onSave, onClose}) {
   const s = (k,v) => setF(p=>({...p,[k]:v}));
   const lookup = () => {
     if (!f.ticker) return; setSt("");
-    aiLookup(f.ticker, d=>{setF(p=>({...p,...d,ticker:p.ticker}));setSt("Data populated");}, e=>setSt("Error: "+e), setLd);
+    aiLookup(f.ticker, d=>{setF(p=>({...p,...d,ticker:p.ticker}));setSt("Data populated");}, e=>setSt("Error: "+e), setLd, f.name);
   };
   const valid = f.ticker && +f.shares >= 0 && +f.divPerShare >= 0;
   const prev = +f.shares * +f.divPerShare * (FREQ.find(x=>x.id===f.freqId)?.months.length||12);
@@ -668,7 +689,8 @@ export default function App() {
             updated = updated.map(x=>x.id===h.id?{...x,notes:"error",lookupError:err,suggestions:suggs}:x);
             res();
           },
-          ()=>{}
+          ()=>{},
+          h.name
         );
       });
       setProcCurrent(i+1);
@@ -737,7 +759,8 @@ export default function App() {
         aiLookup(h.ticker,
           d=>{clearTimeout(timer);setHoldings(p=>p.map(x=>x.id===h.id?{...x,...d,ticker:x.ticker,shares:x.shares,notes:"",lookupError:null,suggestions:null}:x));done++;res();},
           err=>{clearTimeout(timer);const suggs=generateSuggestions(h.ticker);setHoldings(p=>p.map(x=>x.id===h.id?{...x,notes:"error",lookupError:err,suggestions:suggs}:x));done++;errs++;res();},
-          ()=>{}
+          ()=>{},
+          h.name
         );
       });
       await new Promise(r=>setTimeout(r,300));
@@ -917,7 +940,7 @@ export default function App() {
               <div className="chdr"><span className="ctit">Holdings</span><span className="cbdg">{holdings.length} positions — edit shares inline</span></div>
               <div style={{overflowX:"auto"}}>
                 <table className="tbl">
-                  <thead><tr><th>Ticker</th><th>Name</th><th>Type</th><th>Shares</th><th>Price</th><th>Mkt Value</th><th>Div/Pmt</th><th>Frequency</th><th>Annual</th><th></th></tr></thead>
+                  <thead><tr><th>Ticker</th><th>Name</th><th>Type</th><th>Shares</th><th>Price</th><th>Mkt Value</th><th>Div/Pmt</th><th>Frequency</th><th>Annual</th><th>Yield</th><th></th></tr></thead>
                   <tbody>
                     {holdings.map(h=>{
                       const fr=FREQ.find(f=>f.id===h.freqId);
@@ -945,6 +968,7 @@ export default function App() {
                           <td style={{fontFamily:"monospace",fontSize:10,color:an>0?"#10b981":hasErr?"#ef4444":"#94a3b8"}}>
                             {an>0?fmt(an):hasErr?"Fix needed":"No Dividend"}
                           </td>
+                          <td style={{fontFamily:"monospace",fontSize:10,color:"#64748b"}}>{an>0&&mv>0?(an/mv*100).toFixed(2)+"%":"--"}</td>
                           <td><div style={{display:"flex",gap:3}}>
                             {hasErr&&<button className="rb" style={{color:"#ef4444",borderColor:"#fca5a5"}} onClick={()=>setView("problems")}>Fix</button>}
                             <button className="rb" onClick={()=>setModal(h)}>Edit</button>
