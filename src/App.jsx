@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef } from "react";
+import { readTransactions, incomeFromTransactions } from "./transactions.js";
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, PieChart, Pie, Cell, AreaChart, Area, CartesianGrid } from "recharts";
 
 // ── Constants ──────────────────────────────────────────────────────────────
@@ -166,16 +167,19 @@ const d = JSON.parse(text.replace(/:\s*NaN\b/g, ":null").replace(/:\s*-?Infinity
       ...(data.price != null  ? { price:data.price }                      : {}),
       ...(data.last_payment_date ? { lastPaymentDate:data.last_payment_date } : {}),
       ...(data.note           ? { notes:data.note }                       : {}),
-      ...(coupon ? { divPerShare:coupon, freqId:quarterlyFreq(data.freqId, data.last_payment_date), type:"preferred" } : {}),
+      ...(coupon ? { divPerShare:coupon, freqId:quarterlyFreq(data.freqId, data.last_payment_date), type:"preferred", source:"coupon" } : { source:"yahoo" }),
     });
   } catch(e) {
     // Yahoo has nothing (e.g. DCOMP), but the coupon still tells us the income.
     const coupon = couponPayment(ticker, name);
-    if (coupon) onResult({ divPerShare:coupon, freqId:"q_mar", type:"preferred" });
+    if (coupon) onResult({ divPerShare:coupon, freqId:"q_mar", type:"preferred", source:"coupon" });
     else onError(e.message||"Failed");
   }
   finally { onLoad(false); }
 }
+
+// Where each holding's payout figure came from
+const SOURCES = { coupon:"Coupon", schwab:"Schwab paid", yahoo:"Yahoo avg", edited:"Edited" };
 
 // ── Calc helpers ───────────────────────────────────────────────────────────
 function calcMonthly(holdings) {
@@ -612,7 +616,7 @@ function HoldingModal({holding, onSave, onClose}) {
         {+f.shares>0&&+f.divPerShare>0&&<div className="prev">Annual: <strong>{fmt(prev)}</strong></div>}
         <div className="mftr">
           <button className="cbtn" onClick={onClose}>Cancel</button>
-          <button className="sbtn" disabled={!valid} onClick={()=>onSave({...f,shares:+f.shares,divPerShare:+f.divPerShare,id:holding?.id||Date.now()})}>
+          <button className="sbtn" disabled={!valid} onClick={()=>onSave({...f,shares:+f.shares,divPerShare:+f.divPerShare,source:holding&&+f.divPerShare===+holding.divPerShare&&f.freqId===holding.freqId?holding.source:"edited",id:holding?.id||Date.now()})}>
             {holding?"Save Changes":"Add Holding"}
           </button>
         </div>
@@ -643,6 +647,8 @@ export default function App() {
   const [procTotal, setProcTotal]     = useState(0);
   const [procTicker, setProcTicker]   = useState("");
   const fileRef = useRef();
+  const txnRef  = useRef();
+  const txns    = useRef([]);
 
   // Persist
   useEffect(()=>{
@@ -659,6 +665,19 @@ export default function App() {
 
   useEffect(()=>{ if(!rdy) return; window.storage?.set("fic_v1",JSON.stringify(holdings)).catch(()=>{}); },[holdings,rdy]);
   useEffect(()=>{ if(!rdy) return; window.storage?.set("fic_target_v1",String(target)).catch(()=>{}); },[target,rdy]);
+
+  // Replace Yahoo's figures with what Schwab actually paid, where the file shows it
+  const withTransactions = list => !txns.current.length ? list
+    : list.map(h=>h.lookupError?h:{...h,special:0,warning:null,...(incomeFromTransactions(h,txns.current)||{})});
+
+  const loadTransactions = rows => {
+    txns.current = readTransactions(rows);
+    const updated = withTransactions(holdings);
+    setHoldings(updated);
+    const n = updated.filter(h=>h.source==="schwab").length;
+    setBulkStatus("Schwab payments through "+fmtDate(txns.current[0].iso)+" — "+n+" holdings updated");
+    setTimeout(()=>setBulkStatus(""),12000);
+  };
 
   // Auto-lookup after import
   const runAutoLookup = async (holdingsList) => {
@@ -698,6 +717,7 @@ export default function App() {
     }
     clearInterval(blink);
     setProcTicker("");
+    updated = withTransactions(updated);
     setHoldings(updated);
     const problems = updated.filter(h=>h.lookupError);
     if (problems.length===0) { setAppState("allclear"); }
@@ -709,7 +729,13 @@ export default function App() {
     const reader = new FileReader();
     reader.onload = ev => {
       try {
+        const isTxn = /^\W*Date\W+Action\W/i.test(ev.target.result);
         const rows = parseCSV(ev.target.result);
+        if (isTxn) {
+          if (!holdings.length) { alert("That is the Schwab transactions file. Upload your portfolio (positions) CSV first, then import transactions from the dashboard."); return; }
+          loadTransactions(rows); return;
+        }
+        if (e.target===txnRef.current) { alert("That is not a Schwab transactions file. In Schwab, use Transaction History, then Export as CSV."); return; }
         const mapped = rows.map((r,i)=>({
           _idx:i,
           ticker:(r["Symbol"]||r["symbol"]||r["Ticker"]||"").replace(/\s/g,"").toUpperCase(),
@@ -833,6 +859,7 @@ export default function App() {
     <>
       <style>{CSS}</style>
       <input ref={fileRef} type="file" accept=".csv" style={{display:"none"}} onChange={handleFile}/>
+      <input ref={txnRef} type="file" accept=".csv" style={{display:"none"}} onChange={handleFile}/>
       <div className="app">
 
         <header className="hdr">
@@ -854,6 +881,7 @@ export default function App() {
             {(needsLookup>0||problemCount>0)&&<button className="lbtn" onClick={bulkLookup} disabled={bulkRunning}>{bulkRunning?"Running...":"Lookup "+(needsLookup+problemCount)}</button>}
             {bulkStatus&&<span className="bstat">{bulkStatus}</span>}
             <button className="ibtn" onClick={()=>fileRef.current&&fileRef.current.click()}>Import CSV</button>
+            <button className="ibtn" onClick={()=>txnRef.current&&txnRef.current.click()}>Import Transactions</button>
             <button className="abtn" onClick={()=>setModal("add")}>+ Add</button>
             <button className="rbtn" onClick={()=>{setHoldings([]);setAppState("upload");}}>Reset</button>
           </div>
@@ -964,9 +992,11 @@ export default function App() {
                           <td style={{fontFamily:"monospace",fontSize:10,color:"#64748b"}}>{h.price!=null?fmt(h.price,2):"--"}</td>
                           <td style={{fontFamily:"monospace",fontSize:10}}>{mv!=null?fmt(mv):"--"}</td>
                           <td style={{fontFamily:"monospace",fontSize:10}}>{h.divPerShare>0?fmt(h.divPerShare,4):"--"}</td>
-                          <td style={{fontSize:9,color:"#64748b",whiteSpace:"nowrap"}}>{fr?.label.split(" (")[0]}</td>
+                          <td style={{fontSize:9,color:"#64748b",whiteSpace:"nowrap"}}>{fr?.label.split(" (")[0]}
+                            <div style={{fontFamily:"monospace",fontSize:8,color:h.warning?"#d97706":h.source==="schwab"?"#10b981":"#94a3b8"}}>{h.warning||SOURCES[h.source]||""}</div></td>
                           <td style={{fontFamily:"monospace",fontSize:10,color:an>0?"#10b981":hasErr?"#ef4444":"#94a3b8"}}>
                             {an>0?fmt(an):hasErr?"Fix needed":"No Dividend"}
+                            {h.special>0&&<div style={{fontSize:8,color:"#d97706",whiteSpace:"nowrap"}}>+{fmt(h.special)} special</div>}
                           </td>
                           <td style={{fontFamily:"monospace",fontSize:10,color:"#64748b"}}>{an>0&&mv>0?(an/mv*100).toFixed(2)+"%":"--"}</td>
                           <td><div style={{display:"flex",gap:3}}>
