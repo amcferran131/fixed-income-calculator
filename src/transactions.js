@@ -91,13 +91,18 @@ export function incomeFromTransactions(h, allTxns) {
     return out;
   }
 
-  // Too little history to tell a steady payer from an uneven one: keep Yahoo's average.
+  // Too little history to tell a steady payer from an uneven one: keep the saved figure.
   const n = perYear;
   const clean = regular.filter(p=>p.clean);
-  if (!n || clean.length < 4) return out;
+  if (!n || clean.length < 4) {
+    // Nothing saved for a new holding, so start from its first payment and say so.
+    if (h.missing && clean.length) return { ...out, divPerShare:clean[0].per, source:"schwab", missing:false,
+      freqId:out.freqId||quarterId(recent), warning:`Only ${clean.length} payment${clean.length>1?"s":""} so far` };
+    return out;
+  }
 
   const sample = clean.slice(0,4).map(p=>p.per);
-  const uneven = h.type==="bond" || Math.max(...sample)/Math.min(...sample) > 1.4;
+  const uneven = (n===4 && /\bETF\b/i.test(h.name||"")) || Math.max(...sample)/Math.min(...sample) > 1.4;
   if (uneven) {
     // ETFs and variable payers: one payment isn't typical, so average a full year.
     const year = regular.slice(0,n);
@@ -106,7 +111,7 @@ export function incomeFromTransactions(h, allTxns) {
   } else {
     out.divPerShare = clean[0].per;
   }
-  if (extra>0) out.special = extra; // Yahoo's average already includes these, so only show them here
-  out.source = "schwab";
+  if (extra>0) out.special = extra; // saved figures may be averages that already include these
+  out.source = "schwab"; out.missing = false;
   return out;
 }

@@ -1,13 +1,14 @@
 import { useState, useEffect, useRef } from "react";
 import { readTransactions, incomeFromTransactions } from "./transactions.js";
 import { taxBreakdown } from "./tax.js";
+import { autoPayout } from "./payouts.js";
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, PieChart, Pie, Cell, AreaChart, Area, CartesianGrid } from "recharts";
 
 // ── Constants ──────────────────────────────────────────────────────────────
 const SEC_TYPES = {
   stock:     { label: "Equity Stock",    color: "#3b82f6", bg: "#3b82f615" },
   reit:      { label: "Other",           color: "#8b5cf6", bg: "#8b5cf615" },
-  bond:      { label: "ETF",             color: "#06b6d4", bg: "#06b6d415" },
+  bond:      { label: "Fund / ETF",             color: "#06b6d4", bg: "#06b6d415" },
   preferred: { label: "Preferred Stock", color: "#10b981", bg: "#10b98115" },
   cd:        { label: "Other",           color: "#f59e0b", bg: "#f59e0b15" },
 };
@@ -85,94 +86,8 @@ function getShares(row) {
   return key ? row[key] : "0";
 }
 
-// ── Schwab symbols and coupons ─────────────────────────────────────────────
-// Schwab writes preferreds as EQH/PRC; Yahoo writes the same security as EQH-PC.
-const YAHOO_EXCEPTIONS = { "DCOM/PR":"DCOMP" };
-function toYahoo(ticker) {
-  const t = ticker.toUpperCase();
-  return YAHOO_EXCEPTIONS[t] || t.replace(/\/PR([A-Z])$/, "-P$1");
-}
-
-// Preferreds and baby bonds pay a fixed rate on par, whatever the market price.
-// Par is $25 unless listed here.
-const PAR_VALUES = { "GOOGN":50, "GOOGM":50, "WFC/PRL":1000, "WFC-PL":1000 };
-
-// Reads the rate from Schwab's description, e.g. "FIFTH THIRD B 4.95% PFDPFD SER K".
-function couponPayment(ticker, name, price) {
-  const m = (name||"").match(/(\d+(?:\.\d+)?)\s*%\s*PFD/i);
-  if (!m) return null;
-  const rate = +m[1], par = PAR_VALUES[ticker.toUpperCase()] || 25;
-  if (!(rate > 0 && rate <= 15)) return null;
-  if (price != null && price > par*1.5) return null; // par is probably not $25
-  return rate/100*par/4;
-}
-
-// These pay quarterly. Yahoo often misreads newer issues as annual or semi-annual,
-// so work out the quarter from the last ex-dividend date (cash follows in ~2-3 weeks).
-function quarterlyFreq(freqId, lastExDate) {
-  if (/^q_/.test(freqId||"")) return freqId;
-  if (!lastExDate) return "q_mar";
-  const d = new Date(lastExDate+"T12:00:00"); d.setDate(d.getDate()+18);
-  return ["q_mar","q_jan","q_feb"][(d.getMonth()+1)%3];
-}
-
-// ── Suggestion Engine ──────────────────────────────────────────────────────
-function generateSuggestions(ticker) {
-  const t = ticker.toUpperCase();
-  const suggestions = [];
-
-  // Preferreds: never suggest BASE/PR or BASE. Both return the common stock.
-  const series = !/\/PR$/.test(t) && t.match(/^(.+?)[/-]PR?([A-Z])$/);
-  const noSep = t.replace(/[/\-.]/g,"");
-  if (series) {
-    const [, base, letter] = series;
-    suggestions.push({ ticker: base+"-P"+letter, confidence:"green",  reason:"Yahoo preferred format → "+base+"-P"+letter });
-    suggestions.push({ ticker: base+"P"+letter,  confidence:"yellow", reason:"Concatenated → "+base+"P"+letter });
-  } else if (/\/PR$/.test(t)) {
-    const base = t.slice(0,-3);
-    suggestions.push({ ticker: base+"P",   confidence:"green",  reason:"Concatenated → "+base+"P" });
-    suggestions.push({ ticker: base+"-PA", confidence:"yellow", reason:"Series A → "+base+"-PA" });
-  } else if (noSep !== t) {
-    suggestions.push({ ticker:noSep, confidence:"green", reason:"Remove separators → "+noSep });
-  }
-  while (suggestions.length < 3) suggestions.push({ ticker:"", confidence:"red", reason:"Manual entry needed" });
-  return suggestions.slice(0,3);
-}
-
-// ── Railway API ────────────────────────────────────────────────────────────
-async function aiLookup(ticker, onResult, onError, onLoad, name) {
-  onLoad(true);
-  try {
-    const r = await fetch("/api/dividends", {
-      method:"POST", headers:{"Content-Type":"application/json"},
-      body: JSON.stringify({ tickers:[toYahoo(ticker)] }),
-    });
-    const text = await r.text();
-const d = JSON.parse(text.replace(/:\s*NaN\b/g, ":null").replace(/:\s*-?Infinity\b/g, ":null"));
-    if (d.errors?.length && !d.results?.length) throw new Error(d.errors[0].error);
-    const data = d.results?.[0];
-    if (!data) throw new Error("No data returned");
-    const coupon = couponPayment(ticker, name, data.price);
-    onResult({
-      divPerShare: data.dividend_per_payment ?? (data.dividend_per_share != null && data.payment_frequency ? +(data.dividend_per_share/data.payment_frequency).toFixed(4) : 0),
-      freqId: data.freqId ?? "q_mar",
-      ...(data.sec_type       ? { type:data.sec_type }                    : {}),
-      ...(data.price != null  ? { price:data.price }                      : {}),
-      ...(data.last_payment_date ? { lastPaymentDate:data.last_payment_date } : {}),
-      ...(data.note           ? { notes:data.note }                       : {}),
-      ...(coupon ? { divPerShare:coupon, freqId:quarterlyFreq(data.freqId, data.last_payment_date), type:"preferred", source:"coupon" } : { source:"yahoo" }),
-    });
-  } catch(e) {
-    // Yahoo has nothing (e.g. DCOMP), but the coupon still tells us the income.
-    const coupon = couponPayment(ticker, name);
-    if (coupon) onResult({ divPerShare:coupon, freqId:"q_mar", type:"preferred", source:"coupon" });
-    else onError(e.message||"Failed");
-  }
-  finally { onLoad(false); }
-}
-
 // Where each holding's payout figure came from
-const SOURCES = { coupon:"Coupon", schwab:"Schwab paid", yahoo:"Yahoo avg", edited:"Edited" };
+const SOURCES = { coupon:"Coupon", schwab:"Schwab paid", saved:"Saved 1/27", assumed:"Assumes 4%", edited:"Edited", yahoo:"Yahoo avg" };
 
 // ── Saved data (this browser only) ─────────────────────────────────────────
 const store = {
@@ -216,15 +131,15 @@ function StepUpload({onFile, fileRef}) {
       <div className="step-badge">Step 1 of 3</div>
       <div className="fic-logo">FIC</div>
       <h1 className="fic-title">Fixed Income Calculator</h1>
-      <p className="fic-sub">Upload your brokerage CSV to calculate your portfolio's dividend and interest income.</p>
+      <p className="fic-sub">Upload your Schwab positions CSV to calculate your portfolio's dividend and interest income.</p>
       <button className="upload-btn" onClick={()=>fileRef.current&&fileRef.current.click()}>
-        Upload Brokerage CSV →
+        Upload Positions CSV →
       </button>
       <p className="privacy-note">Your data never leaves your browser. Nothing is stored on any server.</p>
       <div style={{width:"100%",maxWidth:420,marginTop:20,display:"flex",flexDirection:"column",gap:0}}>
         <div className="step-card step-card-dim">
           <div className="step-num step-num-dim">2</div>
-          <div><strong>Confirm Dividends</strong><span>Each symbol is verified against live data</span></div>
+          <div><strong>Confirm Dividends</strong><span>Payouts come from coupons and your Schwab payments</span></div>
         </div>
         <div className="step-card step-card-dim">
           <div className="step-num step-num-dim">3</div>
@@ -246,7 +161,7 @@ function ImportModal({rows, onConfirm, onClose}) {
     <div className="overlay" onClick={e=>e.target===e.currentTarget&&onClose()}>
       <div className="mbox" style={{maxWidth:580}}>
         <div className="mhdr"><h3>Review Positions — {inc.length} selected</h3><button className="xbtn" onClick={onClose}>✕</button></div>
-        <p style={{fontSize:12,color:"#64748b",marginBottom:12}}>Uncheck any positions to exclude. All others will be verified in Step 2.</p>
+        <p style={{fontSize:12,color:"#64748b",marginBottom:12}}>Uncheck any positions to exclude. All others will be loaded with Schwab's prices.</p>
         <div style={{maxHeight:340,overflowY:"auto",border:"1px solid #e2e8f0",borderRadius:8,marginBottom:16}}>
           <table style={{width:"100%",borderCollapse:"collapse",fontSize:12}}>
             <thead><tr style={{background:"#f8fafc",position:"sticky",top:0}}>
@@ -270,187 +185,10 @@ function ImportModal({rows, onConfirm, onClose}) {
         <div className="mftr">
           <button className="cbtn" onClick={onClose}>Cancel</button>
           <button className="sbtn" onClick={()=>onConfirm(inc)}>
-            Confirm {inc.length} Positions — Start Verification →
+            Confirm {inc.length} Positions — Load →
           </button>
         </div>
       </div>
-    </div>
-  );
-}
-
-// ══════════════════════════════════════════════════════════════════════════
-// STEP 2 — Processing / Confirming Dividends
-// ══════════════════════════════════════════════════════════════════════════
-function StepProcessing({msg, current, total, ticker}) {
-  return (
-    <div className="step-screen">
-      <div className="step-badge">Step 2 of 3</div>
-      <div className="fic-logo">FIC</div>
-      <h1 className="fic-title">Confirming Dividends</h1>
-      <p className="fic-sub">Verifying each symbol against live market data. Please wait.</p>
-
-      <div className="processing-box">
-        <div className="spinner"/>
-        <div className="processing-msg">{msg}</div>
-        {ticker && <div className="processing-ticker">Looking up <strong>{ticker}</strong></div>}
-        <div className="progress-bar-wrap">
-          <div className="progress-bar-fill" style={{width: total>0 ? `${Math.round((current/total)*100)}%` : "0%"}}/>
-        </div>
-        <div className="progress-label">{current} of {total} symbols confirmed</div>
-      </div>
-
-      <div className="step-card step-card-done">
-        <div className="step-num step-num-done">✓</div>
-        <div><strong>CSV Uploaded</strong><span>{total} positions imported</span></div>
-      </div>
-      <div className="step-card step-card-active">
-        <div className="step-num">2</div>
-        <div><strong>Confirming Dividends</strong><span>Verifying dividend data for each symbol</span></div>
-      </div>
-      <div className="step-card step-card-dim">
-        <div className="step-num step-num-dim">3</div>
-        <div><strong>View Income</strong><span>Coming up next</span></div>
-      </div>
-    </div>
-  );
-}
-
-// ══════════════════════════════════════════════════════════════════════════
-// STEP 3a — Problems
-// ══════════════════════════════════════════════════════════════════════════
-const CONF_STYLE = {
-  green:  { bg:"#f0fdf4", border:"#86efac", badge:"#16a34a", badgeBg:"#dcfce7", label:"High" },
-  yellow: { bg:"#fffbeb", border:"#fcd34d", badge:"#92400e", badgeBg:"#fef3c7", label:"Med"  },
-  red:    { bg:"#fef2f2", border:"#fca5a5", badge:"#991b1b", badgeBg:"#fee2e2", label:"Low"  },
-};
-
-function StepProblems({holdings, onApplySuggestion, onRetryAll, onGoToDashboard}) {
-  const problems = holdings.filter(h => h.lookupError);
-  const [trying, setTrying] = useState({});
-  const [tryResult, setTryResult] = useState({});
-
-  if (problems.length === 0) {
-    return (
-      <div className="step-screen">
-        <div className="step-badge">Step 3 of 3</div>
-        <div style={{fontSize:64,marginBottom:16}}>✅</div>
-        <h1 className="fic-title" style={{color:"#10b981"}}>All Symbols Confirmed</h1>
-        <p className="fic-sub">Every position verified successfully. Your income data is ready.</p>
-        <button className="upload-btn" style={{background:"#10b981",marginTop:8}} onClick={onGoToDashboard}>
-          View Income Dashboard →
-        </button>
-      </div>
-    );
-  }
-
-  const trySuggestion = (holding, sugTicker) => {
-    if (!sugTicker) return;
-    setTrying(p=>({...p,[holding.id]:sugTicker}));
-    setTryResult(p=>({...p,[holding.id]:null}));
-    aiLookup(sugTicker,
-      data => {
-        setTrying(p=>({...p,[holding.id]:null}));
-        setTryResult(p=>({...p,[holding.id]:{ok:true,msg:"Found! Applying..."}}));
-        onApplySuggestion(holding.id, sugTicker, data);
-      },
-      err => {
-        setTrying(p=>({...p,[holding.id]:null}));
-        setTryResult(p=>({...p,[holding.id]:{ok:false,msg:"Failed: "+err}}));
-      },
-      ()=>{},
-      holding.name
-    );
-  };
-
-  return (
-    <div className="app">
-      <header className="hdr">
-        <div className="hleft">
-          <div className="logo">FIC</div>
-          <div>
-            <div className="title">Fixed Income Calculator</div>
-            <div className="sub">Step 3 — Resolve Problem Tickers</div>
-          </div>
-        </div>
-        <div className="hright">
-          <button className="lbtn" onClick={onRetryAll}>Retry All Lookups</button>
-        </div>
-      </header>
-
-      <div className="card" style={{background:"#fef2f2",borderColor:"#fca5a5"}}>
-        <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",flexWrap:"wrap",gap:10}}>
-          <div>
-            <div style={{fontFamily:"'DM Mono',monospace",fontSize:11,color:"#991b1b",textTransform:"uppercase",letterSpacing:".1em",marginBottom:4}}>Action Required</div>
-            <div style={{fontSize:22,fontWeight:800,color:"#1e293b"}}>{problems.length} symbol{problems.length!==1?"s":""} could not be confirmed</div>
-            <div style={{fontSize:12,color:"#64748b",marginTop:3}}>Click a suggestion below to test and apply. <strong>Green = highest confidence.</strong> Once all are resolved, you can view your income.</div>
-          </div>
-          {holdings.filter(h=>!h.lookupError&&h.divPerShare>0).length > 0 &&
-            <button className="sbtn" onClick={onGoToDashboard}>Skip — View Dashboard Anyway →</button>
-          }
-        </div>
-      </div>
-
-      {problems.map(h => {
-        const suggs = h.suggestions || generateSuggestions(h.ticker);
-        const isTrying = trying[h.id];
-        const result = tryResult[h.id];
-        return (
-          <div key={h.id} className="card" style={{borderLeft:"4px solid #ef4444"}}>
-            <div style={{display:"flex",alignItems:"flex-start",justifyContent:"space-between",marginBottom:14,flexWrap:"wrap",gap:8}}>
-              <div>
-                <div style={{display:"flex",alignItems:"center",gap:8,marginBottom:4}}>
-                  <span style={{fontFamily:"'DM Mono',monospace",fontWeight:700,fontSize:20,color:"#1e293b"}}>{h.ticker}</span>
-                  <span style={{background:"#fee2e2",color:"#991b1b",fontFamily:"monospace",fontSize:10,padding:"2px 8px",borderRadius:20,fontWeight:700}}>UNRESOLVED</span>
-                </div>
-                <div style={{fontSize:12,color:"#64748b",marginBottom:4}}>{h.name}</div>
-                <div style={{fontFamily:"'DM Mono',monospace",fontSize:10,color:"#ef4444",background:"#fef2f2",border:"1px solid #fca5a5",borderRadius:6,padding:"3px 8px",display:"inline-block"}}>
-                  {h.lookupError}
-                </div>
-              </div>
-              <div style={{fontFamily:"'DM Mono',monospace",fontSize:12,color:"#64748b",textAlign:"right"}}>
-                <div>{(h.shares||0).toLocaleString()} shares</div>
-              </div>
-            </div>
-
-            <div style={{fontFamily:"'Outfit',sans-serif",fontSize:15,fontWeight:800,color:"#1e293b",marginBottom:10}}>
-              Suggested Replacements — Click to Test &amp; apply
-            </div>
-            <div style={{display:"flex",flexDirection:"column",gap:7}}>
-              {suggs.map((sg,idx) => {
-                const cs = CONF_STYLE[sg.confidence];
-                const isThisTrying = isTrying === sg.ticker;
-                return (
-                  <div key={idx}
-                    style={{display:"flex",alignItems:"center",gap:10,background:cs.bg,border:`1px solid ${cs.border}`,borderRadius:8,padding:"12px 14px",cursor:sg.ticker?"pointer":"default",opacity:sg.ticker?1:0.45,transition:"opacity .15s"}}
-                    onClick={()=>!isThisTrying&&sg.ticker&&trySuggestion(h,sg.ticker)}
-                  >
-                    <span style={{background:cs.badgeBg,color:cs.badge,fontFamily:"monospace",fontSize:9,fontWeight:700,padding:"2px 8px",borderRadius:20,flexShrink:0,minWidth:38,textAlign:"center"}}>{cs.label}</span>
-                    <span style={{fontFamily:"'DM Mono',monospace",fontWeight:700,fontSize:15,color:"#1e293b",flexShrink:0,minWidth:96}}>{sg.ticker||"—"}</span>
-                    <span style={{fontSize:12,color:"#64748b",flex:1}}>{sg.reason}</span>
-                    <span style={{fontFamily:"monospace",fontSize:11,color:cs.badge,flexShrink:0}}>
-                      {isThisTrying ? "Testing..." : sg.ticker ? "Click to apply →" : ""}
-                    </span>
-                  </div>
-                );
-              })}
-            </div>
-
-            {result && (
-              <div style={{marginTop:10,fontFamily:"'DM Mono',monospace",fontSize:11,padding:"7px 12px",borderRadius:6,background:result.ok?"#f0fdf4":"#fef2f2",color:result.ok?"#16a34a":"#dc2626",border:`1px solid ${result.ok?"#86efac":"#fca5a5"}`}}>
-                {result.ok ? "✓ " : "✕ "}{result.msg}
-              </div>
-            )}
-          </div>
-        );
-      })}
-
-      {problems.length > 0 && holdings.filter(h=>!h.lookupError).length > 0 && (
-        <div style={{textAlign:"center",paddingBottom:20}}>
-          <button className="cbtn" style={{fontSize:13,padding:"10px 20px"}} onClick={onGoToDashboard}>
-            Skip remaining problems — View Dashboard Anyway
-          </button>
-        </div>
-      )}
     </div>
   );
 }
@@ -463,8 +201,8 @@ function StepAllClear({count, onGoToDashboard}) {
     <div className="step-screen">
       <div className="step-badge">Step 3 of 3</div>
       <div style={{fontSize:72,marginBottom:8,animation:"popIn .4s ease"}}>✅</div>
-      <h1 className="fic-title" style={{color:"#10b981"}}>All Symbols Confirmed</h1>
-      <p className="fic-sub">{count} positions verified successfully. Your income data is ready.</p>
+      <h1 className="fic-title" style={{color:"#10b981"}}>All Positions Ready</h1>
+      <p className="fic-sub">{count} positions loaded. Your income data is ready.</p>
 
       <div className="step-card step-card-done">
         <div className="step-num step-num-done">✓</div>
@@ -472,7 +210,7 @@ function StepAllClear({count, onGoToDashboard}) {
       </div>
       <div className="step-card step-card-done">
         <div className="step-num step-num-done">✓</div>
-        <div><strong>Dividends Confirmed</strong><span>All symbols verified successfully</span></div>
+        <div><strong>Dividends Confirmed</strong><span>Every position has a payout</span></div>
       </div>
       <button className="upload-btn" style={{background:"#10b981",fontSize:17,padding:"16px 40px",marginTop:8,animation:"popIn .5s ease .1s both"}} onClick={onGoToDashboard}>
         View Income Dashboard →
@@ -584,12 +322,9 @@ function PaymentSchedule({holdings}) {
 // ══════════════════════════════════════════════════════════════════════════
 function HoldingModal({holding, onSave, onClose}) {
   const [f, setF] = useState(holding||{ticker:"",name:"",type:"stock",shares:"",divPerShare:"",freqId:"q_mar",notes:""});
-  const [st, setSt] = useState(""); const [ld, setLd] = useState(false);
   const s = (k,v) => setF(p=>({...p,[k]:v}));
-  const lookup = () => {
-    if (!f.ticker) return; setSt("");
-    aiLookup(f.ticker, d=>{setF(p=>({...p,...d,ticker:p.ticker}));setSt("Data populated");}, e=>setSt("Error: "+e), setLd, f.name);
-  };
+  // Drop any typed-in payout and go back to the coupon, Schwab payments or saved figure
+  const auto = () => setF(p=>({...p,...autoPayout({...p,price:+p.price||null})}));
   const valid = f.ticker && +f.shares >= 0 && +f.divPerShare >= 0;
   const prev = +f.shares * +f.divPerShare * (FREQ.find(x=>x.id===f.freqId)?.months.length||12);
   return (
@@ -598,9 +333,8 @@ function HoldingModal({holding, onSave, onClose}) {
         <div className="mhdr"><h3>{holding?"Edit Holding":"Add Holding"}</h3><button className="xbtn" onClick={onClose}>✕</button></div>
         <div className="lrow">
           <input className="inp tkr" placeholder="TICKER" value={f.ticker} onChange={e=>s("ticker",e.target.value.toUpperCase())}/>
-          <button className="aibtn" onClick={lookup} disabled={!f.ticker||ld}>{ld?"...":"Lookup"}</button>
+          <button className="aibtn" onClick={auto} disabled={!f.ticker}>Use automatic</button>
         </div>
-        {st&&<div className={"ast "+(st.startsWith("Data")?"ok":"er")}>{st}</div>}
         <div className="fgrid">
           <div className="fi full"><label>Security Name</label><input className="inp" value={f.name} onChange={e=>s("name",e.target.value)}/></div>
           <div className="fi"><label>Type</label>
@@ -615,12 +349,13 @@ function HoldingModal({holding, onSave, onClose}) {
               {FREQ.map(x=><option key={x.id} value={x.id}>{x.label}</option>)}
             </select>
           </div>
+          <div className="fi full"><label>Price ($)</label><input className="inp" type="number" min="0" step="0.01" value={f.price??""} onChange={e=>s("price",e.target.value)}/></div>
           <div className="fi full"><label>Notes</label><input className="inp" value={f.notes||""} onChange={e=>s("notes",e.target.value)}/></div>
         </div>
         {+f.shares>0&&+f.divPerShare>0&&<div className="prev">Annual: <strong>{fmt(prev)}</strong></div>}
         <div className="mftr">
           <button className="cbtn" onClick={onClose}>Cancel</button>
-          <button className="sbtn" disabled={!valid} onClick={()=>onSave({...f,shares:+f.shares,divPerShare:+f.divPerShare,id:holding?.id||Date.now()})}>
+          <button className="sbtn" disabled={!valid} onClick={()=>onSave({...f,shares:+f.shares,divPerShare:+f.divPerShare,price:+f.price||null,id:holding?.id||Date.now()})}>
             {holding?"Save Changes":"Add Holding"}
           </button>
         </div>
@@ -633,7 +368,7 @@ function HoldingModal({holding, onSave, onClose}) {
 // MAIN APP
 // ══════════════════════════════════════════════════════════════════════════
 export default function App() {
-  // appState: "upload" | "processing" | "allclear" | "problems" | "dashboard"
+  // appState: "upload" | "allclear" | "dashboard"
   const [appState, setAppState]   = useState("upload");
   const [holdings, setHoldings]   = useState([]);
   const [view, setView]           = useState("dashboard");
@@ -641,17 +376,12 @@ export default function App() {
   const [impModal, setImpModal]   = useState(null);
   const [active, setActive]       = useState(null);
   const [rdy, setRdy]             = useState(false);
-  const [bulkRunning, setBulkRunning] = useState(false);
   const [bulkStatus, setBulkStatus]   = useState("");
-  const [procMsg, setProcMsg]     = useState("Processing");
-  const [procCurrent, setProcCurrent] = useState(0);
-  const [procTotal, setProcTotal]     = useState(0);
-  const [procTicker, setProcTicker]   = useState("");
   const fileRef = useRef();
   const txnRef  = useRef();
   const txns    = useRef([]);
   const [taxOpen, setTaxOpen] = useState(null);
-  const [loaded, setLoaded] = useState(""); // date the prices were looked up
+  const [loaded, setLoaded] = useState(""); // when Schwab wrote the positions file
 
   // Reload whatever was saved last time
   useEffect(()=>{
@@ -662,17 +392,16 @@ export default function App() {
     setRdy(true);
   },[]);
 
-  // Save changes, but not a half-finished lookup
-  useEffect(()=>{ if(rdy && holdings.length && appState!=="processing") store.set("fic_v1",holdings); },[holdings,rdy,appState]);
+  useEffect(()=>{ if(rdy && holdings.length) store.set("fic_v1",holdings); },[holdings,rdy]);
 
   const resetAll = () => {
     if (!window.confirm("Clear all holdings, transactions and edits saved in this browser?")) return;
     store.clear(); txns.current=[]; setLoaded(""); setHoldings([]); setAppState("upload");
   };
 
-  // Replace Yahoo's figures with what Schwab actually paid, where the file shows it
+  // Use what Schwab actually paid, where the transactions file shows it
   const withTransactions = list => !txns.current.length ? list
-    : list.map(h=>h.lookupError?h:{...h,special:0,warning:null,...(incomeFromTransactions(h,txns.current)||{})});
+    : list.map(h=>({...h,special:0,warning:null,...(incomeFromTransactions(h,txns.current)||{})}));
 
   const loadTransactions = rows => {
     txns.current = readTransactions(rows);
@@ -682,52 +411,6 @@ export default function App() {
     const n = updated.filter(h=>h.source==="schwab").length;
     setBulkStatus("Schwab payments through "+fmtDate(txns.current[0].iso)+" — "+n+" holdings updated");
     setTimeout(()=>setBulkStatus(""),12000);
-  };
-
-  // Auto-lookup after import
-  const runAutoLookup = async (holdingsList, edits={}) => {
-    let dot=0;
-    const blink = setInterval(()=>{ dot=(dot+1)%4; setProcMsg("Processing"+".".repeat(dot)); },500);
-    let updated = [...holdingsList];
-    setProcTotal(holdingsList.length);
-    setProcCurrent(0);
-
-    for (let i=0; i<holdingsList.length; i++) {
-      const h = holdingsList[i];
-      setProcTicker(h.ticker);
-      await new Promise(res=>{
-        const timer = setTimeout(()=>{
-          const suggs = generateSuggestions(h.ticker);
-          updated = updated.map(x=>x.id===h.id?{...x,notes:"error",lookupError:"Timeout",suggestions:suggs}:x);
-          res();
-        }, 30000);
-        aiLookup(h.ticker,
-          d=>{
-            clearTimeout(timer);
-            updated = updated.map(x=>x.id===h.id?{...x,...d,ticker:x.ticker,shares:x.shares,notes:"",lookupError:null,suggestions:null}:x);
-            res();
-          },
-          err=>{
-            clearTimeout(timer);
-            const suggs = generateSuggestions(h.ticker);
-            updated = updated.map(x=>x.id===h.id?{...x,notes:"error",lookupError:err,suggestions:suggs}:x);
-            res();
-          },
-          ()=>{},
-          h.name
-        );
-      });
-      setProcCurrent(i+1);
-      await new Promise(r=>setTimeout(r,300));
-    }
-    clearInterval(blink);
-    setProcTicker("");
-    updated = withTransactions(updated.map(h=>edits[h.ticker]?{...h,...edits[h.ticker],lookupError:null}:h));
-    setLoaded(today()); store.set("fic_loaded_v1", today());
-    setHoldings(updated);
-    const problems = updated.filter(h=>h.lookupError);
-    if (problems.length===0) { setAppState("allclear"); }
-    else { setAppState("problems"); }
   };
 
   const handleFile = e => {
@@ -747,8 +430,12 @@ export default function App() {
           ticker:(r["Symbol"]||r["symbol"]||r["Ticker"]||"").replace(/\s/g,"").toUpperCase(),
           name:(r["Description"]||r["description"]||r["Name"]||r["Investment Name"]||"").trim(),
           shares:parseNum(getShares(r)),
+          price:parseNum(r["Price"])||null,
+          assetType:r["Asset Type"]||"",
         })).filter(r=>r.ticker&&r.ticker.length>=1&&r.ticker.length<=12&&r.shares>0);
         if (mapped.length===0){alert("No positions found. Please use a CSV positions export from your brokerage.");return;}
+        const asOf = ev.target.result.match(/as of .*?(\d{4})\/(\d\d)\/(\d\d)/i);
+        mapped.asOf = asOf ? MN[+asOf[2]-1]+" "+(+asOf[3])+", "+asOf[1] : today();
         setImpModal(mapped);
       } catch(err){alert("Could not read file: "+err.message);}
     };
@@ -757,55 +444,20 @@ export default function App() {
   };
 
   const confirmImport = rows => {
-    const newH = rows.map((r,i)=>({
-      id:Date.now()+i, ticker:r.ticker, name:r.name||r.ticker,
-      type:"stock", shares:r.shares, divPerShare:0, freqId:"q_mar", notes:"needs-lookup",
-    }));
-    // Keep figures typed in by hand when a fresh portfolio file is loaded
+    // Keep figures typed in by hand when a fresh positions file is loaded
     const edits = {};
-    holdings.filter(h=>h.source==="edited").forEach(h=>{ edits[h.ticker]={divPerShare:h.divPerShare,freqId:h.freqId,source:"edited"}; });
-    setHoldings(newH);
-    setImpModal(null);
-    setAppState("processing");
-    runAutoLookup(newH, edits);
+    holdings.filter(h=>h.source==="edited").forEach(h=>{ edits[h.ticker]={divPerShare:h.divPerShare,freqId:h.freqId,source:"edited",missing:false}; });
+    const next = withTransactions(rows.map((r,i)=>({
+      id:Date.now()+i, ticker:r.ticker, name:r.name||r.ticker, shares:r.shares, price:r.price, assetType:r.assetType,
+      ...autoPayout(r), ...edits[r.ticker],
+    })));
+    setHoldings(next);
+    setLoaded(impModal.asOf); store.set("fic_loaded_v1", impModal.asOf);
+    setImpModal(null); setView("dashboard");
+    setAppState(next.some(h=>h.missing) ? "dashboard" : "allclear");
   };
 
-  const applySuggestion = (holdingId, newTicker, data) => {
-    setHoldings(p=>p.map(h=>h.id===holdingId?{...h,...data,ticker:newTicker,notes:"",lookupError:null,suggestions:null}:h));
-  };
-
-  // After applySuggestion, check if all problems resolved
-  useEffect(()=>{
-    if (appState==="problems") {
-      const remaining = holdings.filter(h=>h.lookupError);
-      if (remaining.length===0 && holdings.length>0) setAppState("allclear");
-    }
-  },[holdings]);
-
-  const bulkLookup = async () => {
-    const missing = holdings.filter(h=>h.notes==="needs-lookup"||h.lookupError);
-    if (!missing.length){setBulkStatus("All positions have rates.");setTimeout(()=>setBulkStatus(""),3000);return;}
-    setBulkRunning(true);
-    let done=0, errs=0;
-    for (const h of missing) {
-      setBulkStatus(done+"/"+missing.length+" — "+h.ticker+"...");
-      await new Promise(res=>{
-        const timer=setTimeout(()=>{done++;errs++;res();},30000);
-        aiLookup(h.ticker,
-          d=>{clearTimeout(timer);setHoldings(p=>p.map(x=>x.id===h.id?withTransactions([{...x,...d,ticker:x.ticker,shares:x.shares,notes:"",lookupError:null,suggestions:null}])[0]:x));done++;res();},
-          err=>{clearTimeout(timer);const suggs=generateSuggestions(h.ticker);setHoldings(p=>p.map(x=>x.id===h.id?{...x,notes:"error",lookupError:err,suggestions:suggs}:x));done++;errs++;res();},
-          ()=>{},
-          h.name
-        );
-      });
-      await new Promise(r=>setTimeout(r,300));
-    }
-    setBulkRunning(false);
-    setBulkStatus(errs>0?errs+" problem"+(errs>1?"s":"")+" found":"Done — "+done+" updated");
-    setTimeout(()=>setBulkStatus(""),8000);
-  };
-
-  const saveH  = h0 => {const [h]=withTransactions([h0]);setHoldings(p=>modal?.id?p.map(x=>x.id===h.id?h:x):[...p,h]);setModal(null);};
+  const saveH  = h0 => {const [h]=withTransactions([{...h0,missing:h0.missing&&!(h0.divPerShare>0)}]);setHoldings(p=>modal?.id?p.map(x=>x.id===h.id?h:x):[...p,h]);setModal(null);};
   const delH   = id => setHoldings(p=>p.filter(h=>h.id!==id));
   const updS   = (id,v) => setHoldings(p=>p.map(h=>h.id===id?{...h,shares:Math.max(0,+v||0)}:h));
 
@@ -817,8 +469,7 @@ export default function App() {
   const mx  = Math.max(...mo,1);
   const bst = mo.indexOf(Math.max(...mo));
   const nowM = new Date().getMonth();
-  const needsLookup  = holdings.filter(h=>h.notes==="needs-lookup").length;
-  const problemCount = holdings.filter(h=>h.lookupError).length;
+  const missing = holdings.filter(h=>h.missing).length;
   const mktVal = holdings.reduce((a,h)=>a+(h.price||0)*h.shares,0);
   const barD = MN.map((m,i)=>({month:m,income:+mo[i].toFixed(2)}));
   const cumD = MN.map((m,i)=>({month:m,actual:+mo.slice(0,i+1).reduce((a,b)=>a+b,0).toFixed(2)}));
@@ -836,30 +487,10 @@ export default function App() {
     </>
   );
 
-  if (appState==="processing") return (
-    <>
-      <style>{CSS}</style>
-      <StepProcessing msg={procMsg} current={procCurrent} total={procTotal} ticker={procTicker}/>
-    </>
-  );
-
   if (appState==="allclear") return (
     <>
       <style>{CSS}</style>
       <StepAllClear count={holdings.length} onGoToDashboard={()=>{setView("dashboard");setAppState("dashboard");}}/>
-    </>
-  );
-
-  if (appState==="problems") return (
-    <>
-      <style>{CSS}</style>
-      <StepProblems
-        holdings={holdings}
-        onApplySuggestion={applySuggestion}
-        onRetryAll={bulkLookup}
-        onGoToDashboard={()=>{setView("dashboard");setAppState("dashboard");}}
-      />
-      {modal&&<HoldingModal holding={modal==="add"?null:modal} onSave={saveH} onClose={()=>setModal(null)}/>}
     </>
   );
 
@@ -881,15 +512,12 @@ export default function App() {
             <div className="navtabs">
               <button className={"ntab"+(view==="dashboard"?" active":"")} onClick={()=>setView("dashboard")}>Dashboard</button>
               <button className={"ntab"+(view==="schedule"?" active":"")} onClick={()=>setView("schedule")}>Payment Schedule</button>
-              {problemCount>0&&<button className={"ntab ntab-warn"+(view==="problems"?" active":"")} onClick={()=>setView("problems")}>
-                Problems <span className="pbadge">{problemCount}</span>
-              </button>}
             </div>
           </div>
           <div className="hright">
-            {(needsLookup>0||problemCount>0)&&<button className="lbtn" onClick={bulkLookup} disabled={bulkRunning}>{bulkRunning?"Running...":"Lookup "+(needsLookup+problemCount)}</button>}
+            {missing>0&&<span className="bstat" style={{color:"#b45309",background:"#fffbeb",borderColor:"#fcd34d"}}>{missing} need{missing===1?"s":""} a payout</span>}
             {bulkStatus&&<span className="bstat">{bulkStatus}</span>}
-            <button className="ibtn" onClick={()=>fileRef.current&&fileRef.current.click()}>Import CSV</button>
+            <button className="ibtn" onClick={()=>fileRef.current&&fileRef.current.click()}>Import Positions</button>
             <button className="ibtn" onClick={()=>txnRef.current&&txnRef.current.click()}>Import Transactions</button>
             <button className="abtn" onClick={()=>setModal("add")}>+ Add</button>
             <button className="rbtn" onClick={resetAll}>Reset</button>
@@ -898,7 +526,6 @@ export default function App() {
 
         {view==="schedule"&&<PaymentSchedule holdings={holdings}/>}
 
-        {view==="problems"&&<StepProblems holdings={holdings} onApplySuggestion={applySuggestion} onRetryAll={bulkLookup} onGoToDashboard={()=>setView("dashboard")}/>}
 
         {view==="dashboard"&&<>
           <div className="kpis">
@@ -907,7 +534,7 @@ export default function App() {
               {l:"Monthly Avg",   v:fmt(avg),        s:"per month",       c:"#1e293b"},
               {l:"Best Month",    v:MN[bst],         s:fmt(Math.max(...mo))+" est", c:"#8b5cf6"},
               {l:"Holdings",      v:holdings.length, s:"positions",       c:"#1e293b"},
-              {l:"Market Value",  v:mktVal>0?fmt(mktVal):"--", s:"based on lookups", c:"#1e293b"},
+              {l:"Market Value",  v:mktVal>0?fmt(mktVal):"--", s:"at Schwab's prices", c:"#1e293b"},
             ].map((k,i)=>(
               <div key={i} className="kpi">
                 <div className="klbl">{k.l}</div>
@@ -960,17 +587,15 @@ export default function App() {
                       const fr=FREQ.find(f=>f.id===h.freqId);
                       const an=h.shares*h.divPerShare*(fr?.months.length||12);
                       const ti=SEC_TYPES[h.type];
-                      const hasErr=!!h.lookupError;
-                      const needsL=h.notes==="needs-lookup";
+                      const hasErr=!!h.missing;
                       const mv=h.price!=null?h.price*h.shares:null;
                       const yl=an>0&&mv>0?an/mv*100:0;
                       return(
-                        <tr key={h.id} style={{background:hasErr?"#fef2f2":needsL?"#fffbeb":""}}>
+                        <tr key={h.id} style={{background:hasErr?"#fffbeb":""}}>
                           <td><div style={{display:"flex",alignItems:"center",gap:5}}>
                             <span style={{width:6,height:6,borderRadius:"50%",background:hasErr?"#ef4444":ti?.color,display:"inline-block",flexShrink:0}}/>
                             <span style={{fontFamily:"monospace",fontWeight:600,fontSize:11}}>{h.ticker}
                               {hasErr&&<span style={{color:"#ef4444",fontSize:9,marginLeft:2}}>✕</span>}
-                              {needsL&&!hasErr&&<span style={{color:"#f59e0b",fontSize:9,marginLeft:2}}>!</span>}
                             </span>
                           </div></td>
                           <td><div className="nm">{h.name}</div></td>
@@ -982,7 +607,7 @@ export default function App() {
                           <td style={{fontSize:9,color:"#64748b",whiteSpace:"nowrap"}}>{fr?.label.split(" (")[0]}
                             <div style={{fontFamily:"monospace",fontSize:8,color:h.warning?"#d97706":h.source==="schwab"?"#10b981":"#94a3b8"}}>{h.warning||SOURCES[h.source]||""}</div></td>
                           <td style={{fontFamily:"monospace",fontSize:10,color:an>0?"#10b981":hasErr?"#ef4444":"#94a3b8"}}>
-                            {an>0?fmt(an):hasErr?"Fix needed":"No Dividend"}
+                            {an>0?fmt(an):hasErr?"Enter payout":"No Dividend"}
                             {h.special>0&&<div style={{fontSize:8,color:"#d97706",whiteSpace:"nowrap"}}>+{fmt(h.special)} special</div>}
                           </td>
                           <td style={{fontFamily:"monospace",fontSize:10,color:yl>=HIGH_YIELD?"#d97706":"#64748b",fontWeight:yl>=HIGH_YIELD?700:400}}>
@@ -990,7 +615,7 @@ export default function App() {
                             {yl>=HIGH_YIELD&&<div style={{fontSize:8}}>⚠ Check</div>}
                           </td>
                           <td><div style={{display:"flex",gap:3}}>
-                            {hasErr&&<button className="rb" style={{color:"#ef4444",borderColor:"#fca5a5"}} onClick={()=>setView("problems")}>Fix</button>}
+                            {hasErr&&<button className="rb" style={{color:"#ef4444",borderColor:"#fca5a5"}} onClick={()=>setModal(h)}>Enter</button>}
                             <button className="rb" onClick={()=>setModal(h)}>Edit</button>
                             <button className="rb del" onClick={()=>delH(h.id)}>✕</button>
                           </div></td>
