@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef } from "react";
 import { readTransactions, incomeFromTransactions } from "./transactions.js";
+import { taxBreakdown } from "./tax.js";
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, PieChart, Pie, Cell, AreaChart, Area, CartesianGrid } from "recharts";
 
 // ── Constants ──────────────────────────────────────────────────────────────
@@ -43,14 +44,6 @@ const fmt = (n, d=0) => n == null ? "--" :
 
 const fmtDate = s => { if(!s) return null; const p=s.split('-'); return MN[+p[1]-1]+' '+p[2]; };
 const parseNum = s => parseFloat(String(s||"0").replace(/[$,%\s,"()]/g,"")) || 0;
-
-// ── Tax Treatment Dummy Data (placeholder until manual entry is built) ───────
-const TAX_DUMMY = [
-  { label:"Qualified",    value:42000, pct:46, color:"#10b981" },
-  { label:"Non-Qualified",value:28000, pct:30, color:"#3b82f6" },
-  { label:"199A / REIT",  value:15000, pct:16, color:"#f59e0b" },
-  { label:"Tax-Exempt",   value:6878,  pct:8,  color:"#06b6d4" },
-];
 
 // ── CSV Parsing ────────────────────────────────────────────────────────────
 function splitLine(line) {
@@ -657,6 +650,7 @@ export default function App() {
   const fileRef = useRef();
   const txnRef  = useRef();
   const txns    = useRef([]);
+  const [taxOpen, setTaxOpen] = useState(null);
   const [loaded, setLoaded] = useState(""); // date the prices were looked up
 
   // Reload whatever was saved last time
@@ -817,6 +811,7 @@ export default function App() {
 
   const mo = calcMonthly(holdings);
   const types = calcTypes(holdings);
+  const taxes = taxBreakdown(holdings.map(h=>({h,annual:(h.shares||0)*(h.divPerShare||0)*((FREQ.find(f=>f.id===h.freqId)||FREQ[0]).months.length)})), txns.current);
   const ann = mo.reduce((a,b)=>a+b,0);
   const avg = ann/12;
   const mx  = Math.max(...mo,1);
@@ -1044,22 +1039,32 @@ export default function App() {
               </div>
 
               <div className="card">
-                <div className="chdr"><span className="ctit">By Tax Treatment</span><span className="cbdg">Dummy data — coming soon</span></div>
+                <div className="chdr"><span className="ctit">By Tax Treatment</span><span className="cbdg">Estimated — tap a row</span></div>
                 <ResponsiveContainer width="100%" height={150}>
-                  <PieChart><Pie data={TAX_DUMMY} dataKey="value" nameKey="label" cx="50%" cy="50%" innerRadius={38} outerRadius={62} paddingAngle={3}>
-                    {TAX_DUMMY.map((d,i)=><Cell key={i} fill={d.color} stroke="transparent"/>)}
+                  <PieChart><Pie data={taxes} dataKey="value" nameKey="label" cx="50%" cy="50%" innerRadius={38} outerRadius={62} paddingAngle={3}>
+                    {taxes.map((d,i)=><Cell key={i} fill={d.color} stroke="transparent"/>)}
                   </Pie><Tooltip formatter={v=>fmt(v)} contentStyle={{background:"#fff",border:"1px solid #e2e8f0",borderRadius:8,fontFamily:"monospace",fontSize:11}}/></PieChart>
                 </ResponsiveContainer>
                 <div style={{marginTop:8,display:"flex",flexDirection:"column",gap:5}}>
-                  {TAX_DUMMY.map(d=>(
-                    <div key={d.label} style={{display:"flex",alignItems:"center",gap:7,fontSize:11}}>
-                      <span style={{width:7,height:7,borderRadius:"50%",background:d.color,flexShrink:0}}/>
-                      <span style={{flex:1,color:"#64748b",fontFamily:"monospace",fontSize:10}}>{d.label}</span>
-                      <span style={{fontFamily:"monospace"}}>{fmt(d.value)}</span>
-                      <span style={{color:"#94a3b8",fontFamily:"monospace",fontSize:10}}>{d.pct}%</span>
+                  {taxes.map(d=>(
+                    <div key={d.key} style={{cursor:"pointer"}} onClick={()=>setTaxOpen(taxOpen===d.key?null:d.key)}>
+                      <div style={{display:"flex",alignItems:"center",gap:7,fontSize:11}}>
+                        <span style={{width:7,height:7,borderRadius:"50%",background:d.color,flexShrink:0}}/>
+                        <span style={{flex:1,color:"#64748b",fontFamily:"monospace",fontSize:10}}>{d.label} {taxOpen===d.key?"▾":"▸"}</span>
+                        <span style={{fontFamily:"monospace"}}>{fmt(d.value)}</span>
+                        <span style={{color:"#94a3b8",fontFamily:"monospace",fontSize:10}}>{Math.round(d.value/ann*100)}%</span>
+                      </div>
+                      {taxOpen===d.key&&<div style={{margin:"5px 0 6px 14px",paddingLeft:8,borderLeft:`2px solid ${d.color}55`}}>
+                        {d.items.map(({h,annual})=>(
+                          <div key={h.id} style={{display:"flex",justifyContent:"space-between",fontFamily:"monospace",fontSize:10,color:"#64748b",padding:"1px 0"}}>
+                            <span>{h.ticker}</span><span>{fmt(annual)}</span>
+                          </div>
+                        ))}
+                      </div>}
                     </div>
                   ))}
                 </div>
+                <div className="hint" style={{marginTop:8}}>Your 1099-DIV has the final split</div>
               </div>
             </div>
           </div>
